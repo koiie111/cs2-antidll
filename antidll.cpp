@@ -1,6 +1,5 @@
 #include "antidll.h"
 
-#include <engine2/isource2server.h>
 #include <engine2/ivengineserver2.h>
 #include <entity2/globalvars_base.h>
 #include <filesystem/ifilesystem.h>
@@ -32,14 +31,13 @@ struct Config
 	float interval = 5.0f;
 };
 
+IFileSystem* filesystem = nullptr;
 IVEngineServer2* engine = nullptr;
-ISource2Server* server = nullptr;
-ISource2GameClients* clients = nullptr;
+CTimer* scanTimer = nullptr;
 IUtilsApi* utils = nullptr;
 IPlayersApi* players = nullptr;
 PluginId utilsId = 0;
 PluginId playersId = 0;
-bool active = false;
 Config config;
 antidll::PunishedSlots punished{};
 antidll::ScanClock scanClock;
@@ -57,8 +55,24 @@ const char* ReadConfig(IFileSystem* filesystem, Config& settings)
 	settings.logs = values->GetBool("logs", false);
 	if (settings.punishType && settings.punishCommand.find_first_not_of(" \t\r\n") == std::string::npos)
 		return "punish_command must be set in command mode";
-	if (!antidll::ParseInterval(values->GetString("interval", "5"), settings.interval))
-		return "interval must be a finite positive number in seconds";
+	if (const auto* interval = values->FindKey("interval"))
+	{
+		switch (interval->GetDataType())
+		{
+			case KeyValues::TYPE_INT:
+			case KeyValues::TYPE_FLOAT:
+				settings.interval = values->GetFloat("interval", 0.0f);
+				if (std::isfinite(settings.interval) && settings.interval > 0.0f)
+					break;
+				return "interval must be a finite positive number in seconds";
+			case KeyValues::TYPE_STRING:
+				if (antidll::ParseInterval(values->GetString("interval", ""), settings.interval))
+					break;
+				return "interval must be a finite positive number in seconds";
+			default:
+				return "interval must be a finite positive number in seconds";
+		}
+	}
 
 	std::string path = std::string(g_SMAPI->GetBaseDir()) + "/" + EventsPath;
 	std::ifstream events(path);
@@ -102,52 +116,27 @@ void HandleDetection(int slot, std::uint64_t steamId, const std::string& event)
 	}
 }
 
-KHook::Return<void> OnFrame(ISource2Server*, bool simulating, bool, bool lastTick)
+float ScanPlayers()
 {
-	if (active && simulating && lastTick)
-	{
-		auto* globals = engine->GetServerGlobals();
-		if (!globals)
-			scanClock = {};
-		else if (scanClock.Due(globals->curtime, config.interval))
-			antidll::ScanSlots(*players, *utils, config.events, punished, 0, antidll::SlotCount, HandleDetection);
-	}
-	return {KHook::Action::Ignore};
-}
+	antidll::ScanSlots(*players, *utils, config.events, punished, 0, antidll::SlotCount,
+		[](int slot) { return engine->GetPlayerUserId(CPlayerSlot(slot)).Get(); }, HandleDetection);
 
-KHook::Return<void> OnConnected(ISource2GameClients*, CPlayerSlot slot, const char*,
-	uint64, const char*, const char*, bool)
-{
-	antidll::ResetSlot(punished, slot.Get());
-	return {KHook::Action::Ignore};
+	if (const auto* globals = utils->GetCGlobalVars())
+		return scanClock.NextDelay(globals->curtime, config.interval);
+	scanClock = {};
+	return config.interval;
 }
-
-KHook::Return<void> OnDisconnected(ISource2GameClients*, CPlayerSlot slot,
-	ENetworkDisconnectionReason, const char*, uint64, const char*)
-{
-	antidll::ResetSlot(punished, slot.Get());
-	return {KHook::Action::Ignore};
-}
-
-KHook::Virtual<ISource2Server, void, bool, bool, bool> frameHook(&ISource2Server::GameFrame, nullptr, OnFrame);
-KHook::Virtual<ISource2GameClients, void, CPlayerSlot, const char*, uint64, const char*, const char*, bool>
-	connectHook(&ISource2GameClients::OnClientConnected, nullptr, OnConnected);
-KHook::Virtual<ISource2GameClients, void, CPlayerSlot, ENetworkDisconnectionReason, const char*, uint64, const char*>
-	disconnectHook(&ISource2GameClients::ClientDisconnect, nullptr, OnDisconnected);
 
 void Stop()
 {
-	if (active)
-	{
-		active = false;
-		frameHook.Remove(server);
-		disconnectHook.Remove(clients);
-		connectHook.Remove(clients);
-	}
+	// OnPluginUnload can invalidate the timer provider before this runs.
+	if (scanTimer && utils)
+		utils->RemoveTimer(scanTimer);
+	scanTimer = nullptr;
 	utils = nullptr;
 	players = nullptr;
 	utilsId = playersId = 0;
-	punished.fill(0);
+	punished.fill({});
 	scanClock = {};
 }
 }
@@ -156,27 +145,16 @@ bool AntiDLL::Load(PluginId id, ISmmAPI* ismm, char* error, size_t maxlen, bool)
 {
 	PLUGIN_SAVEVARS();
 
-	IFileSystem* filesystem = nullptr;
 	GET_V_IFACE_CURRENT(GetFileSystemFactory, filesystem, IFileSystem, FILESYSTEM_INTERFACE_VERSION);
 	GET_V_IFACE_CURRENT(GetEngineFactory, engine, IVEngineServer2, SOURCE2ENGINETOSERVER_INTERFACE_VERSION);
-	GET_V_IFACE_CURRENT(GetServerFactory, server, ISource2Server, SOURCE2SERVER_INTERFACE_VERSION);
-	GET_V_IFACE_CURRENT(GetServerFactory, clients, ISource2GameClients, SOURCE2GAMECLIENTS_INTERFACE_VERSION);
 
-	Config settings;
-	if (const auto* failure = ReadConfig(filesystem, settings))
-	{
-		if (error && maxlen)
-			ismm->Format(error, maxlen, "%s", failure);
-		return false;
-	}
-	config = std::move(settings);
 	ismm->AddListener(this, this);
 	return true;
 }
 
 void AntiDLL::AllPluginsLoaded()
 {
-	if (active)
+	if (scanTimer)
 		return;
 
 	int utilsStatus = META_IFACE_FAILED;
@@ -190,16 +168,25 @@ void AntiDLL::AllPluginsLoaded()
 		return;
 	}
 
-	connectHook.Add(clients);
-	disconnectHook.Add(clients);
-	frameHook.Add(server);
-	active = true;
+	// The engine's KeyValues system is initialized by this stage on cold starts.
+	Config settings;
+	if (const auto* failure = ReadConfig(filesystem, settings))
+	{
+		Stop();
+		META_CONPRINTF("[%s] %s. Checks disabled.\n", GetLogTag(), failure);
+		return;
+	}
+	config = std::move(settings);
+
+	scanTimer = utils->CreateTimer(config.interval, ScanPlayers);
 }
 
 void AntiDLL::OnPluginUnload(PluginId id)
 {
-	if (active && (id == utilsId || id == playersId))
+	if (scanTimer && (id == utilsId || id == playersId))
 	{
+		if (id == utilsId)
+			utils = nullptr;
 		Stop();
 		META_CONPRINTF("[%s] GameUtils unloaded. Reload AntiDLL after restoring GameUtils.\n", GetLogTag());
 	}

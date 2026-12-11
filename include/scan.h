@@ -17,13 +17,12 @@
 namespace antidll
 {
 constexpr int SlotCount = 64;
-using PunishedSlots = std::array<std::uint64_t, SlotCount>;
-
-inline void ResetSlot(PunishedSlots& punished, int slot)
+struct PunishedConnection
 {
-	if (slot >= 0 && slot < SlotCount)
-		punished[slot] = 0;
-}
+	std::uint64_t steamId = 0;
+	int userId = -1;
+};
+using PunishedSlots = std::array<PunishedConnection, SlotCount>;
 
 inline bool ReadEvents(std::istream& input, std::vector<std::string>& events)
 {
@@ -80,9 +79,9 @@ inline std::string FormatTemplate(std::string text, std::string_view name,
 }
 
 // The manager and the listener are borrowed for this call only.
-template <typename Players, typename Utils, typename Detection>
+template <typename Players, typename Utils, typename UserId, typename Detection>
 void ScanSlots(Players& players, Utils& utils, const std::vector<std::string>& events,
-	PunishedSlots& punished, int first, int end, Detection&& onDetection)
+	PunishedSlots& punished, int first, int end, UserId&& getUserId, Detection&& onDetection)
 {
 	decltype(utils.GetGameEventManager()) manager = nullptr;
 	for (int slot = first; slot < end; ++slot)
@@ -90,7 +89,7 @@ void ScanSlots(Players& players, Utils& utils, const std::vector<std::string>& e
 		if (players.IsFakeClient(slot))
 			continue;
 		const auto steamId = players.GetSteamID64(slot);
-		if (!steamId || punished[slot] == steamId)
+		if (!steamId || (punished[slot].steamId == steamId && punished[slot].userId == getUserId(slot)))
 			continue;
 		auto* listener = players.GetLegacyGameEventListener(slot);
 		if (!listener)
@@ -105,7 +104,7 @@ void ScanSlots(Players& players, Utils& utils, const std::vector<std::string>& e
 		{
 			if (manager->FindListener(listener, event.c_str()))
 			{
-				punished[slot] = steamId;
+				punished[slot] = {steamId, getUserId(slot)};
 				onDetection(slot, steamId, event);
 				break;
 			}
@@ -117,17 +116,15 @@ void ScanSlots(Players& players, Utils& utils, const std::vector<std::string>& e
 class ScanClock
 {
 public:
-	bool Due(double now, double interval)
+	float NextDelay(double now, double interval)
 	{
 		if (now < lastTime)
-			nextScan = now + interval;
+			nextScan = now;
 		lastTime = now;
-		if (now < nextScan)
-			return false;
 		nextScan += interval;
 		if (nextScan <= now)
 			nextScan = now + interval;
-		return true;
+		return static_cast<float>(nextScan - now);
 	}
 
 private:

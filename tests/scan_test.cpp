@@ -57,11 +57,12 @@ void TestScan()
 	const std::vector<std::string> events{"first", "middle", "last"};
 	Listener listener{"first", "last"};
 	int detections = 0;
+	int userId = 1;
 	std::string match;
 	const auto run = [&] {
-		ScanSlots(players, utils, events, punished, 0, SlotCount,
+		ScanSlots(players, utils, events, punished, 0, SlotCount, [&](int) { return userId; },
 			[&](int slot, std::uint64_t id, const std::string& event) {
-				assert(punished.at(slot) == id);
+				assert(punished.at(slot).steamId == id);
 				++detections;
 				match = event;
 			});
@@ -76,7 +77,7 @@ void TestScan()
 	players.ids[63] = 101;
 	utils.manager = nullptr;
 	run();
-	assert(utils.queries == 1 && punished[0] == 0 && detections == 0);
+	assert(utils.queries == 1 && punished[0].steamId == 0 && detections == 0);
 	utils.manager = &manager;
 	run();
 	assert(utils.queries == 2 && manager.checks == 1 && detections == 1 && match == "first");
@@ -86,10 +87,7 @@ void TestScan()
 	listener.match = "";
 	run();
 	assert(manager.checks == 4 && detections == 2 && match == "last");
-	ResetSlot(punished, -1);
-	ResetSlot(punished, 64);
-	assert(punished[0] == 102 && punished[63] == 0);
-	ResetSlot(punished, 0);
+	++userId; // The same SteamID reconnected with a new engine user ID.
 	players.listeners[63] = &listener;
 	listener.second = "";
 	run();
@@ -125,21 +123,21 @@ void TestClock()
 	{
 		ScanClock clock;
 		int scans = 0;
+		double deadline = 0;
 		for (int tick = 0; tick <= 3600 * 64; ++tick)
 		{
 			const double now = tick / 64.0;
-			if (clock.Due(now, interval))
+			if (now + 1e-8 >= deadline)
 			{
-				++scans;
 				const double error = now - scans * interval;
 				assert(error >= -1e-8 && error <= (1.0 / 64) + 1e-8);
+				++scans;
+				deadline = now + clock.NextDelay(now, interval);
 			}
 		}
 		assert(scans >= std::floor(3600.0 / interval) - 1);
-		assert(clock.Due(7200, interval));
-		assert(!clock.Due(7200, interval));
-		assert(!clock.Due(0, interval));
-		assert(clock.Due(interval, interval));
+		assert(clock.NextDelay(7200, interval) > 0);
+		assert(clock.NextDelay(0, interval) == static_cast<float>(interval));
 	}
 }
 
@@ -192,7 +190,7 @@ void Benchmark(const std::vector<std::string>& events, int count, int groups, in
 				if (!groups)
 					ScanOriginal(players, utils, events);
 				else
-					ScanSlots(players, utils, events, punished, slot, slot + width,
+					ScanSlots(players, utils, events, punished, slot, slot + width, [](int) { return 1; },
 						[](int, std::uint64_t, const std::string&) { std::abort(); });
 			}
 			const double ns = std::chrono::duration<double, std::nano>(Clock::now() - before).count() / Repeats;
