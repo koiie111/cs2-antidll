@@ -95,6 +95,24 @@ void TestScan()
 	listener.match = "middle";
 	run();
 	assert(utils.queries == 5 && manager.checks == 14 && detections == 4);
+
+	// GameUtils reports empty slots as fake. Engine user IDs can be reused.
+	players.fake[0] = true;
+	players.ids[63] = 0;
+	run();
+	assert(punished[0].steamId == 0 && punished[63].steamId == 0);
+	players.fake[0] = false;
+	players.ids[63] = 101;
+	run();
+	assert(detections == 6);
+	run();
+	assert(detections == 6);
+
+	// A replacement occupant may never match an event.
+	players.ids[0] = 103;
+	players.listeners[0] = nullptr;
+	run();
+	assert(punished[0].steamId == 0 && detections == 6);
 }
 
 void TestConfig()
@@ -105,6 +123,11 @@ void TestConfig()
 	assert((events == std::vector<std::string>{"one", "two", "last"}));
 	std::istringstream empty("\r\n\n");
 	assert(!ReadEvents(empty, events) && events.size() == 3);
+	std::istringstream whitespace(" \t\r\n   \n");
+	assert(!ReadEvents(whitespace, events) && events.size() == 3);
+	std::istringstream padded(" one\t\r\n\t \r\none\ntwo  ");
+	assert(ReadEvents(padded, events));
+	assert((events == std::vector<std::string>{"one", "two"}));
 	std::istringstream error("event");
 	error.setstate(std::ios_base::badbit);
 	assert(!ReadEvents(error, events));

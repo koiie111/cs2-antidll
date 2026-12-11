@@ -34,9 +34,12 @@ inline bool ReadEvents(std::istream& input, std::vector<std::string>& events)
 		if (first && line.compare(0, 3, "\xEF\xBB\xBF") == 0)
 			line.erase(0, 3);
 		first = false;
-		if (!line.empty() && line.back() == '\r')
-			line.pop_back();
-		if (!line.empty() && seen.insert(line).second)
+		const auto start = line.find_first_not_of(" \t\r");
+		if (start == std::string::npos)
+			continue;
+		line.erase(line.find_last_not_of(" \t\r") + 1);
+		line.erase(0, start);
+		if (seen.insert(line).second)
 			loaded.push_back(std::move(line));
 	}
 	if (!input.eof() || input.bad() || loaded.empty())
@@ -86,10 +89,15 @@ void ScanSlots(Players& players, Utils& utils, const std::vector<std::string>& e
 	decltype(utils.GetGameEventManager()) manager = nullptr;
 	for (int slot = first; slot < end; ++slot)
 	{
-		if (players.IsFakeClient(slot))
-			continue;
-		const auto steamId = players.GetSteamID64(slot);
-		if (!steamId || (punished[slot].steamId == steamId && punished[slot].userId == getUserId(slot)))
+		const auto steamId = players.IsFakeClient(slot) ? 0 : players.GetSteamID64(slot);
+		auto& previous = punished[slot];
+		if (previous.steamId)
+		{
+			if (previous.steamId == steamId && previous.userId == getUserId(slot))
+				continue;
+			previous = {};
+		}
+		if (!steamId)
 			continue;
 		auto* listener = players.GetLegacyGameEventListener(slot);
 		if (!listener)
@@ -104,7 +112,7 @@ void ScanSlots(Players& players, Utils& utils, const std::vector<std::string>& e
 		{
 			if (manager->FindListener(listener, event.c_str()))
 			{
-				punished[slot] = {steamId, getUserId(slot)};
+				previous = {steamId, getUserId(slot)};
 				onDetection(slot, steamId, event);
 				break;
 			}
