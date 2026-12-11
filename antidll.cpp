@@ -1,184 +1,216 @@
-#include <stdio.h>
 #include "antidll.h"
-#include "metamod_oslink.h"
+
+#include <engine2/isource2server.h>
+#include <engine2/ivengineserver2.h>
+#include <entity2/globalvars_base.h>
+#include <filesystem/ifilesystem.h>
+#include <igameevents.h>
+#include <mathlib/vector.h>
+#include <tier0/keyvalues.h>
+#include <variant.h>
+
+#include "include/menus.h"
+#include "include/scan.h"
+
 #include <fstream>
 
 AntiDLL g_AntiDLL;
 PLUGIN_EXPOSE(AntiDLL, g_AntiDLL);
+
+namespace
+{
+constexpr const char* SettingsPath = "addons/configs/AntiDLL/settings.ini";
+constexpr const char* EventsPath = "addons/configs/AntiDLL/events.txt";
+
+struct Config
+{
+	std::vector<std::string> events;
+	std::string chatMessage;
+	std::string punishCommand;
+	int punishType = 0;
+	bool logs = false;
+	float interval = 5.0f;
+};
+
 IVEngineServer2* engine = nullptr;
-CGameEntitySystem* g_pGameEntitySystem = nullptr;
-CEntitySystem* g_pEntitySystem = nullptr;
-CGlobalVars *gpGlobals = nullptr;
+ISource2Server* server = nullptr;
+ISource2GameClients* clients = nullptr;
+IUtilsApi* utils = nullptr;
+IPlayersApi* players = nullptr;
+PluginId utilsId = 0;
+PluginId playersId = 0;
+bool active = false;
+Config config;
+antidll::PunishedSlots punished{};
+antidll::ScanClock scanClock;
 
-IUtilsApi* g_pUtils;
-IPlayersApi* g_pPlayers;
-
-std::vector<std::string> g_vEvents;
-
-int g_iPunishType;
-const char* g_szPunishCommand;
-const char* g_szChatMessage;
-bool g_bLogs;
-float g_flInterval;
-
-bool g_bPunished[64];
-
-CGameEntitySystem* GameEntitySystem()
+const char* ReadConfig(IFileSystem* filesystem, Config& settings)
 {
-	return g_pUtils->GetCGameEntitySystem();
+	auto* values = new KeyValues("Config");
+	KeyValues::AutoDelete cleanup(values);
+	if (!values->LoadFromFile(filesystem, SettingsPath))
+		return "Cannot read addons/configs/AntiDLL/settings.ini";
+
+	settings.punishType = values->GetInt("punish_type", 0);
+	settings.punishCommand = values->GetString("punish_command", "");
+	settings.chatMessage = values->GetString("chat_message", "");
+	settings.logs = values->GetBool("logs", false);
+	if (settings.punishType && settings.punishCommand.find_first_not_of(" \t\r\n") == std::string::npos)
+		return "punish_command must be set in command mode";
+	if (!antidll::ParseInterval(values->GetString("interval", "5"), settings.interval))
+		return "interval must be a finite positive number in seconds";
+
+	std::string path = std::string(g_SMAPI->GetBaseDir()) + "/" + EventsPath;
+	std::ifstream events(path);
+	if (!antidll::ReadEvents(events, settings.events))
+		return "Cannot read a nonempty addons/configs/AntiDLL/events.txt";
+	return nullptr;
 }
 
-void StartupServer()
+void HandleDetection(int slot, std::uint64_t steamId, const std::string& event)
 {
-	g_pGameEntitySystem = GameEntitySystem();
-	g_pEntitySystem = g_pUtils->GetCEntitySystem();
-	gpGlobals = g_pUtils->GetCGlobalVars();
+	const std::string_view command = config.punishType ? config.punishCommand : std::string_view{};
+	const std::string_view chat = config.chatMessage;
+	const auto needs = [command, chat](std::string_view token) {
+		return command.find(token) != std::string_view::npos || chat.find(token) != std::string_view::npos;
+	};
+
+	const char* rawName = config.logs || needs("{name}") ? players->GetPlayerName(slot) : nullptr;
+	const std::string name = rawName ? rawName : "";
+	// Keep the original substitution order, including tokens introduced by the name.
+	const auto hasValue = [&needs, &name](std::string_view token) {
+		return needs(token) || name.find(token) != std::string::npos;
+	};
+	const std::string steam = config.logs || hasValue("{steamid}") ? std::to_string(steamId) : "";
+	const std::string user = hasValue("{userid}") ? std::to_string(slot) : "";
+
+	if (config.logs)
+		utils->LogToFile("AntiDLL", "Player %s(%s) is using event %s\n", name.c_str(), steam.c_str(), event.c_str());
+	if (!chat.empty())
+	{
+		const auto message = antidll::FormatTemplate(config.chatMessage, name, steam, user);
+		utils->PrintToChatAll("%s", message.c_str());
+	}
+	if (config.punishType)
+	{
+		const auto message = antidll::FormatTemplate(config.punishCommand, name, steam, user);
+		engine->ServerCommand(message.c_str());
+	}
+	else
+	{
+		engine->DisconnectClient(CPlayerSlot(slot), NETWORK_DISCONNECT_KICKED);
+	}
 }
 
-bool AntiDLL::Load(PluginId id, ISmmAPI* ismm, char* error, size_t maxlen, bool late)
+KHook::Return<void> OnFrame(ISource2Server*, bool simulating, bool, bool lastTick)
+{
+	if (active && simulating && lastTick)
+	{
+		auto* globals = engine->GetServerGlobals();
+		if (!globals)
+			scanClock = {};
+		else if (scanClock.Due(globals->curtime, config.interval))
+			antidll::ScanSlots(*players, *utils, config.events, punished, 0, antidll::SlotCount, HandleDetection);
+	}
+	return {KHook::Action::Ignore};
+}
+
+KHook::Return<void> OnConnected(ISource2GameClients*, CPlayerSlot slot, const char*,
+	uint64, const char*, const char*, bool)
+{
+	antidll::ResetSlot(punished, slot.Get());
+	return {KHook::Action::Ignore};
+}
+
+KHook::Return<void> OnDisconnected(ISource2GameClients*, CPlayerSlot slot,
+	ENetworkDisconnectionReason, const char*, uint64, const char*)
+{
+	antidll::ResetSlot(punished, slot.Get());
+	return {KHook::Action::Ignore};
+}
+
+KHook::Virtual<ISource2Server, void, bool, bool, bool> frameHook(&ISource2Server::GameFrame, nullptr, OnFrame);
+KHook::Virtual<ISource2GameClients, void, CPlayerSlot, const char*, uint64, const char*, const char*, bool>
+	connectHook(&ISource2GameClients::OnClientConnected, nullptr, OnConnected);
+KHook::Virtual<ISource2GameClients, void, CPlayerSlot, ENetworkDisconnectionReason, const char*, uint64, const char*>
+	disconnectHook(&ISource2GameClients::ClientDisconnect, nullptr, OnDisconnected);
+
+void Stop()
+{
+	if (active)
+	{
+		active = false;
+		frameHook.Remove(server);
+		disconnectHook.Remove(clients);
+		connectHook.Remove(clients);
+	}
+	utils = nullptr;
+	players = nullptr;
+	utilsId = playersId = 0;
+	punished.fill(0);
+	scanClock = {};
+}
+}
+
+bool AntiDLL::Load(PluginId id, ISmmAPI* ismm, char* error, size_t maxlen, bool)
 {
 	PLUGIN_SAVEVARS();
 
-	GET_V_IFACE_CURRENT(GetEngineFactory, g_pCVar, ICvar, CVAR_INTERFACE_VERSION);
+	IFileSystem* filesystem = nullptr;
+	GET_V_IFACE_CURRENT(GetFileSystemFactory, filesystem, IFileSystem, FILESYSTEM_INTERFACE_VERSION);
 	GET_V_IFACE_CURRENT(GetEngineFactory, engine, IVEngineServer2, SOURCE2ENGINETOSERVER_INTERFACE_VERSION);
-	GET_V_IFACE_CURRENT(GetFileSystemFactory, g_pFullFileSystem, IFileSystem, FILESYSTEM_INTERFACE_VERSION);
+	GET_V_IFACE_CURRENT(GetServerFactory, server, ISource2Server, SOURCE2SERVER_INTERFACE_VERSION);
+	GET_V_IFACE_CURRENT(GetServerFactory, clients, ISource2GameClients, SOURCE2GAMECLIENTS_INTERFACE_VERSION);
 
-	g_SMAPI->AddListener( this, this );
-
-	return true;
-}
-
-bool AntiDLL::Unload(char *error, size_t maxlen)
-{
-	ConVar_Unregister();
-	
-	return true;
-}
-
-void LoadConfig()
-{
-	KeyValues* pKVConfig = new KeyValues("Config");
-	if (!pKVConfig->LoadFromFile(g_pFullFileSystem, "addons/configs/AntiDLL/settings.ini")) {
-		g_pUtils->ErrorLog("[%s] Failed to load config addons/configs/AntiDLL/settings.ini", g_PLAPI->GetLogTag());
-		return;
-	}
-
-	g_iPunishType = pKVConfig->GetInt("punish_type", 0);
-	g_szPunishCommand = pKVConfig->GetString("punish_command", "");
-	g_szChatMessage = pKVConfig->GetString("chat_message", "");
-	g_bLogs = pKVConfig->GetBool("logs", false);
-	g_flInterval = pKVConfig->GetFloat("interval", 5.0f);
-}
-
-void LoadEventFile()
-{
-    char szPath[512];
-    g_SMAPI->Format(szPath, sizeof(szPath), "%s/addons/configs/AntiDLL/events.txt", g_SMAPI->GetBaseDir());
-    std::ifstream file(szPath);
-    if (!file.is_open())
-    {
-        g_pUtils->ErrorLog("[%s] Failed to load events file", g_PLAPI->GetLogTag());
-        return;
-    }
-    std::string line;
-    while (std::getline(file, line))
-    {
-        line.erase(std::remove(line.begin(), line.end(), '\n'), line.end());
-        line.erase(std::remove(line.begin(), line.end(), '\r'), line.end());
-        g_vEvents.push_back(line);
-    }
-    file.close();
-}
-
-void ReplaceString(std::string& str, const std::string& from, const std::string& to)
-{
-	size_t start_pos = 0;
-	while((start_pos = str.find(from, start_pos)) != std::string::npos)
+	Config settings;
+	if (const auto* failure = ReadConfig(filesystem, settings))
 	{
-		str.replace(start_pos, from.length(), to);
-		start_pos += to.length();
+		if (error && maxlen)
+			ismm->Format(error, maxlen, "%s", failure);
+		return false;
 	}
-}
-
-void OnClientAuth(int iSlot, uint64 iSteamID64)
-{
-	g_bPunished[iSlot] = false;
+	config = std::move(settings);
+	ismm->AddListener(this, this);
+	return true;
 }
 
 void AntiDLL::AllPluginsLoaded()
 {
-	char error[64];
-	int ret;
-	g_pUtils = (IUtilsApi *)g_SMAPI->MetaFactory(Utils_INTERFACE, &ret, NULL);
-	if (ret == META_IFACE_FAILED)
-	{
-		g_SMAPI->Format(error, sizeof(error), "Missing Utils system plugin");
-		ConColorMsg(Color(255, 0, 0, 255), "[%s] %s\n", GetLogTag(), error);
-		std::string sBuffer = "meta unload "+std::to_string(g_PLID);
-		engine->ServerCommand(sBuffer.c_str());
+	if (active)
 		return;
-	}
-	g_pPlayers = (IPlayersApi *)g_SMAPI->MetaFactory(PLAYERS_INTERFACE, &ret, NULL);
-	if (ret == META_IFACE_FAILED)
+
+	int utilsStatus = META_IFACE_FAILED;
+	int playersStatus = META_IFACE_FAILED;
+	utils = static_cast<IUtilsApi*>(g_SMAPI->MetaFactory(Utils_INTERFACE, &utilsStatus, &utilsId));
+	players = static_cast<IPlayersApi*>(g_SMAPI->MetaFactory(PLAYERS_INTERFACE, &playersStatus, &playersId));
+	if (!utils || utilsStatus != META_IFACE_OK || !players || playersStatus != META_IFACE_OK)
 	{
-		g_SMAPI->Format(error, sizeof(error), "Missing Players system plugin");
-		ConColorMsg(Color(255, 0, 0, 255), "[%s] %s\n", GetLogTag(), error);
-		std::string sBuffer = "meta unload "+std::to_string(g_PLID);
-		engine->ServerCommand(sBuffer.c_str());
+		Stop();
+		META_CONPRINTF("[%s] GameUtils IUtilsApi and IPlayersApi are required. Checks disabled.\n", GetLogTag());
 		return;
 	}
 
-	LoadEventFile();
-	LoadConfig();
-	g_pPlayers->HookOnClientAuthorized(g_PLID, OnClientAuth);
-	g_pUtils->StartupServer(g_PLID, StartupServer);
-	g_pUtils->CreateTimer(g_flInterval, [](){
-		for (int i = 0; i < 64; i++)
-		{
-			if(g_pPlayers->IsFakeClient(i)) continue;
-			uint64 iSteamID64 = g_pPlayers->GetSteamID64(i);
-			if(iSteamID64 == 0) continue;
-			if(g_bPunished[i]) continue;
-			IGameEventListener2* pListener = g_pPlayers->GetLegacyGameEventListener(i);
-			if(!pListener) continue;
-			for (auto& event : g_vEvents)
-			{
-				if(g_pUtils->GetGameEventManager()->FindListener(pListener, event.c_str()))
-				{
-					g_bPunished[i] = true;
-					const char* szName = g_pPlayers->GetPlayerName(i);
-					char szSteamID64[64];
-					g_SMAPI->Format(szSteamID64, sizeof(szSteamID64), "%llu", iSteamID64);
-
-					if(g_bLogs)
-						g_pUtils->LogToFile("AntiDLL", "Player %s(%s) is using event %s\n", szName, szSteamID64, event.c_str());
-					
-					if(g_szChatMessage && g_szChatMessage[0])
-					{
-						std::string sMessage = g_szChatMessage;
-						ReplaceString(sMessage, "{name}", szName);
-						ReplaceString(sMessage, "{steamid}", szSteamID64);
-						ReplaceString(sMessage, "{userid}", std::to_string(i));
-						g_pUtils->PrintToChatAll(sMessage.c_str());
-					}
-
-					if(g_iPunishType) {
-						std::string sMessage = g_szPunishCommand;
-						ReplaceString(sMessage, "{name}", szName);
-						ReplaceString(sMessage, "{steamid}", szSteamID64);
-						ReplaceString(sMessage, "{userid}", std::to_string(i));
-						engine->ServerCommand(sMessage.c_str());
-					} else {
-						engine->DisconnectClient(i, NETWORK_DISCONNECT_KICKED);
-					}
-					break;
-				}
-			}
-		}
-		return g_flInterval;
-	});
+	connectHook.Add(clients);
+	disconnectHook.Add(clients);
+	frameHook.Add(server);
+	active = true;
 }
 
+void AntiDLL::OnPluginUnload(PluginId id)
+{
+	if (active && (id == utilsId || id == playersId))
+	{
+		Stop();
+		META_CONPRINTF("[%s] GameUtils unloaded. Reload AntiDLL after restoring GameUtils.\n", GetLogTag());
+	}
+}
+
+bool AntiDLL::Unload(char*, size_t)
+{
+	Stop();
+	config = {};
+	return true;
+}
 ///////////////////////////////////////
 const char* AntiDLL::GetLicense()
 {
@@ -187,7 +219,7 @@ const char* AntiDLL::GetLicense()
 
 const char* AntiDLL::GetVersion()
 {
-	return "1.0.2";
+	return "1.0.3";
 }
 
 const char* AntiDLL::GetDate()
