@@ -4,19 +4,24 @@ on:
   schedule:
     - cron: '17 6 * * *'
   workflow_dispatch:
+  pull_request:
+    branches: [main]
   push:
     branches: [main]
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: metamod-release
+  group: antidll-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   build:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
+    outputs:
+      metamod_tag: ${{ steps.metamod.outputs.tag }}
+      release_exists: ${{ steps.release.outputs.exists }}
     steps:
       - uses: actions/checkout@v4
 
@@ -46,6 +51,7 @@ jobs:
 
       - name: Check whether release exists
         id: release
+        if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
           MM_TAG: ${{ steps.metamod.outputs.tag }}
@@ -57,28 +63,37 @@ jobs:
           fi
 
       - uses: actions/setup-python@v5
-        if: steps.release.outputs.exists == 'false'
+        if: github.event_name != 'schedule' || steps.release.outputs.exists != 'true'
         with:
           python-version: '3.11'
 
       - name: Install build tools and dependencies
-        if: steps.release.outputs.exists == 'false'
+        if: github.event_name != 'schedule' || steps.release.outputs.exists != 'true'
         env:
           MM_TAG: ${{ steps.metamod.outputs.tag }}
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang zip
+          sudo apt-get install -y clang-14 zip
           python -m pip install --upgrade pip setuptools
           python -m pip install git+https://github.com/alliedmodders/ambuild.git
           mkdir external
           git clone --depth 1 --branch "$MM_TAG" --recurse-submodules --shallow-submodules https://github.com/alliedmodders/metamod-source.git external/metamod-source
-          git clone --depth 1 --branch cs2 https://github.com/alliedmodders/hl2sdk.git external/hl2sdk-cs2
+          git init -q external/hl2sdk-cs2
+          git -C external/hl2sdk-cs2 fetch -q --depth 1 https://github.com/alliedmodders/s2sdk.git 81020d1a26b9d4321b9f030c96929ec18e8c0cff
+          git -C external/hl2sdk-cs2 checkout -q FETCH_HEAD
+
+      - name: Run scan and lifecycle tests
+        if: github.event_name != 'schedule' || steps.release.outputs.exists != 'true'
+        run: |
+          clang++-14 -std=c++20 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -no-pie \
+            -Wall -Wextra -Werror -Iinclude tests/scan_test.cpp -o /tmp/antidll-tests
+          /tmp/antidll-tests
 
       - name: Compile
-        if: steps.release.outputs.exists == 'false'
+        if: github.event_name != 'schedule' || steps.release.outputs.exists != 'true'
         env:
-          CC: clang
-          CXX: clang++
+          CC: clang-14
+          CXX: clang++-14
         run: |
           mkdir build
           cd build
@@ -89,7 +104,7 @@ jobs:
           ambuild
 
       - name: Package and verify original release layout
-        if: steps.release.outputs.exists == 'false'
+        if: github.event_name != 'schedule' || steps.release.outputs.exists != 'true'
         run: |
           mkdir -p dist/AntiDLL dist/configs/AntiDLL dist/metamod
           cp build/package/addons/AntiDLL/AntiDLL.so dist/AntiDLL/
@@ -105,11 +120,27 @@ jobs:
           print('Archive contents:', sorted(actual))
           PY
 
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'schedule' || steps.release.outputs.exists != 'true'
+        with:
+          name: AntiDLL
+          path: AntiDLL.zip
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.build.outputs.release_exists == 'false'
+    permissions:
+      contents: write
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: AntiDLL
       - name: Publish release
-        if: steps.release.outputs.exists == 'false'
         env:
           GH_TOKEN: ${{ github.token }}
-          MM_TAG: ${{ steps.metamod.outputs.tag }}
+          MM_TAG: ${{ needs.build.outputs.metamod_tag }}
         run: |
           gh release create "mm-${MM_TAG}" AntiDLL.zip \
             --repo "$GITHUB_REPOSITORY" \
