@@ -115,6 +115,51 @@ void TestScan()
 	assert(punished[0].steamId == 0 && detections == 6);
 }
 
+void TestPunishment()
+{
+	struct Engine
+	{
+		std::vector<std::string> calls;
+		void ServerCommand(const char* command) { calls.emplace_back(command); }
+		void DisconnectClient(int slot, int reason)
+		{
+			assert(slot == 0 && reason == 7);
+			calls.emplace_back("disconnect");
+		}
+	};
+
+	// A loading client in slot 0 with user ID 256 has no SimpleAdmin target yet.
+	for (const auto* command : {"css_addban {steamid} 0 AntiDLL",
+		"css_addban {steamid} 0 AntiDLL; css_kick #{userid} Banned"})
+	{
+		Engine engine;
+		Players players;
+		players.fake[0] = false;
+		players.ids[0] = 76561198000000001ULL;
+		Listener listener{"bullet_impact"};
+		players.listeners[0] = &listener;
+		Manager manager;
+		Utils utils{&manager};
+		PunishedSlots punished{};
+		for (int scan = 0; scan < 2; ++scan)
+		{
+			ScanSlots(players, utils, {"bullet_impact"}, punished, 0, SlotCount, [](int) { return 256; },
+				[&](int slot, std::uint64_t id, const std::string&) {
+					ApplyPunishment(engine, slot, 7, command, "player", std::to_string(id), std::to_string(slot));
+				});
+		}
+		assert((engine.calls == std::vector<std::string>{"css_addban 76561198000000001 0 AntiDLL", "disconnect"}));
+	}
+
+	Engine kick;
+	ApplyPunishment(kick, 0, 7, "", "", "", "");
+	assert((kick.calls == std::vector<std::string>{"disconnect"}));
+
+	Engine custom;
+	ApplyPunishment(custom, 0, 7, "notify {steamid}", "", "123", "");
+	assert((custom.calls == std::vector<std::string>{"notify 123"}));
+}
+
 void TestConfig()
 {
 	std::vector<std::string> events;
@@ -238,6 +283,7 @@ int main(int argc, char** argv)
 	for (int repeat = 0; repeat < 20; ++repeat)
 	{
 		TestScan();
+		TestPunishment();
 		TestConfig();
 		TestClock();
 	}
