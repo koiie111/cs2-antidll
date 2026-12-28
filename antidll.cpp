@@ -105,15 +105,7 @@ void HandleDetection(int slot, std::uint64_t steamId, const std::string& event)
 		const auto message = antidll::FormatTemplate(config.chatMessage, name, steam, user);
 		utils->PrintToChatAll("%s", message.c_str());
 	}
-	if (config.punishType)
-	{
-		const auto message = antidll::FormatTemplate(config.punishCommand, name, steam, user);
-		engine->ServerCommand(message.c_str());
-	}
-	else
-	{
-		engine->DisconnectClient(CPlayerSlot(slot), NETWORK_DISCONNECT_KICKED);
-	}
+	antidll::ApplyPunishment(*engine, CPlayerSlot(slot), NETWORK_DISCONNECT_KICKED, command, name, steam, user);
 }
 
 float ScanPlayers()
@@ -206,7 +198,7 @@ const char* AntiDLL::GetLicense()
 
 const char* AntiDLL::GetVersion()
 {
-	return "1.0.3";
+	return "1.0.4";
 }
 
 const char* AntiDLL::GetDate()

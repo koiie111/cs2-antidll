@@ -8,6 +8,7 @@
 #include <cstring>
 #include <limits>
 #include <istream>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -79,6 +80,39 @@ inline std::string FormatTemplate(std::string text, std::string_view name,
 	ReplaceAll(text, "{steamid}", steamId);
 	ReplaceAll(text, "{userid}", slot);
 	return text;
+}
+
+inline bool MatchesCommand(std::string_view text, std::string_view action, std::string_view target)
+{
+	std::istringstream tokens{std::string(text)};
+	std::string verb, argument;
+	return (tokens >> verb >> argument) && verb == action && argument == target;
+}
+
+// SimpleAdmin can treat a loading client as offline. Queue the ban by SteamID
+// and disconnect the detected slot while it still belongs to this connection.
+template <typename Engine, typename Slot, typename Reason>
+void ApplyPunishment(Engine& engine, Slot slot, Reason reason, std::string_view command,
+	std::string_view name, std::string_view steamId, std::string_view user)
+{
+	if (!command.empty())
+	{
+		const auto separator = command.find(';');
+		const auto first = command.substr(0, separator);
+		const bool steamBan = MatchesCommand(first, "css_addban", "{steamid}");
+		if (steamBan && separator != std::string_view::npos)
+		{
+			// Older settings queue a second kick by slot, which can target another client.
+			const auto tail = command.substr(separator + 1);
+			if (tail.find(';') == std::string_view::npos && MatchesCommand(tail, "css_kick", "#{userid}"))
+				command = first;
+		}
+		const auto message = FormatTemplate(std::string(command), name, steamId, user);
+		engine.ServerCommand(message.c_str());
+		if (!steamBan)
+			return;
+	}
+	engine.DisconnectClient(slot, reason);
 }
 
 // The manager and the listener are borrowed for this call only.
